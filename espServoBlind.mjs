@@ -1,5 +1,5 @@
 // Zigbee2MQTT external converter for espServoBlind (https://github.com/erkin-io/espServoBlind).
-// For firmware 1.3.0 and later. It also works with older firmware: the feedback items then stay empty.
+// For firmware 1.4.0 and later. It also works with older firmware: the items that firmware does not have then stay empty.
 //
 // Install: Zigbee2MQTT > Settings > Dev console > External converters, as "espServoBlind.mjs"
 // (or copy the file to data/external_converters/). Remove the older "espServoBlind.js" first.
@@ -40,6 +40,9 @@ const ATTR_CHIP_TEMP = 0x0012;
 const ATTR_STATUS = 0x0013;
 const ATTR_FEEDBACK_MV = 0x0014;
 const ATTR_FEEDBACK_POSITION = 0x0015;
+// Connection check (1.4.0): the last incident as a short text, and how many there were
+const ATTR_LAST_INCIDENT = 0x0020;
+const ATTR_INCIDENT_COUNT = 0x0021;
 const calibrationAttrs = {
     calibration_low_us: 0x0016,
     calibration_low_mv: 0x0017,
@@ -55,6 +58,8 @@ const readOnlyAttrs = {
     status: ATTR_STATUS,
     feedback_voltage: ATTR_FEEDBACK_MV,
     feedback_position: ATTR_FEEDBACK_POSITION,
+    last_incident: ATTR_LAST_INCIDENT,
+    incident_count: ATTR_INCIDENT_COUNT,
     ...calibrationAttrs,
 };
 
@@ -71,6 +76,7 @@ const resetReasons = [
 const statuses = ['ok', 'moving', 'blocked', 'no_feedback', 'moved_by_hand', 'calibrating', 'test'];
 
 const FEEDBACK_NOTE = 'Needs a servo with a feedback wire.';
+const COUNTER_NOTE = 'A counter from the Zigbee stack. Not sent by the device: press refresh to read it. It can drop back towards 0 without a restart.';
 
 const attrValue = (data, id) => (data[id] !== undefined ? data[id] : data[`${id}`]);
 
@@ -79,7 +85,18 @@ const readGroups = [
     [...Object.values(tuningAttrs), ATTR_FEEDBACK],
     [ATTR_RESET_REASON, ATTR_BOOT_COUNT, ATTR_CHIP_TEMP, ATTR_STATUS, ATTR_FEEDBACK_MV, ATTR_FEEDBACK_POSITION],
     Object.values(calibrationAttrs),
+    [ATTR_LAST_INCIDENT, ATTR_INCIDENT_COUNT],
 ];
+
+// Counters of the standard Diagnostics cluster (1.4.0): key -> attribute, then the names
+// Zigbee2MQTT may give it in a message
+const DIAGNOSTICS_CLUSTER = 0x0B05;
+const diagnosticAttrs = {
+    radio_send_failures: [0x0105, 'macTxUcastFail'],
+    message_failures: [0x010B, 'apsTxUcastFail', 'aPSTxUcastFail'],
+    route_discoveries: [0x010C, 'routeDiscInitiated'],
+    neighbors_lost: [0x010F, 'neighborStale'],
+};
 
 // Older firmware does not have all of these, and a device that is away can't answer: neither
 // may stop the rest
@@ -122,6 +139,26 @@ const fzCustom = {
             if (boots !== undefined) result.boot_count = boots;
             const temp = attrValue(msg.data, ATTR_CHIP_TEMP);
             if (temp !== undefined && temp !== CHIP_TEMP_UNKNOWN) result.device_temperature = Math.round(temp / 10) / 10;
+            const incident = attrValue(msg.data, ATTR_LAST_INCIDENT);
+            // The device sends this text at a fixed length, filled up with spaces
+            if (incident !== undefined) result.last_incident = `${incident}`.trim();
+            const incidents = attrValue(msg.data, ATTR_INCIDENT_COUNT);
+            if (incidents !== undefined) result.incident_count = incidents;
+            return result;
+        },
+    },
+
+    // The four counters, by name or by number, whichever the message has
+    diagnostics: {
+        cluster: 'haDiagnostic',
+        type: ['readResponse', 'attributeReport'],
+        convert: (model, msg, publish, options, meta) => {
+            const result = {};
+            for (const [key, [id, ...names]] of Object.entries(diagnosticAttrs)) {
+                const name = names.find((n) => msg.data[n] !== undefined);
+                const value = name ? msg.data[name] : attrValue(msg.data, id);
+                if (value !== undefined) result[key] = value;
+            }
             return result;
         },
     },
@@ -166,6 +203,14 @@ const tzCustom = {
         },
     },
 
+    // The device does not report the counters: they are read only on request
+    diagnostics: {
+        key: Object.keys(diagnosticAttrs),
+        convertGet: async (entity, key, meta) => {
+            await entity.read(DIAGNOSTICS_CLUSTER, [diagnosticAttrs[key][0]]);
+        },
+    },
+
     identify: {
         key: ['identify_action'],
         convertSet: async (entity, key, value, meta) => {
@@ -183,7 +228,7 @@ export default {
     // Zigbee OTA updates (manufacturer 0x131B, image type 0x5342)
     ota: true,
 
-    fromZigbee: [fz.cover_position_tilt, fzCustom.espServoBlind],
+    fromZigbee: [fz.cover_position_tilt, fzCustom.espServoBlind, fzCustom.diagnostics],
 
     toZigbee: [
         tz.cover_state,
@@ -192,6 +237,7 @@ export default {
         tzCustom.feedback,
         tzCustom.commands,
         tzCustom.readOnly,
+        tzCustom.diagnostics,
         tzCustom.identify,
     ],
 
@@ -234,6 +280,29 @@ export default {
             .withLabel('Restart count')
             .withDescription('Number of starts since the firmware was first flashed')
             .withCategory('diagnostic'),
+
+        exposes.text('last_incident', ea.STATE_GET)
+            .withLabel('Last incident')
+            .withDescription('The last time the device lost contact with the coordinator, froze or restarted by itself, and how it ' +
+                'got back. Example: "#3 no_route 12m, announce+40s, rst 0, nbr 4 lqi 180" = incident 3, no answer from the ' +
+                'coordinator for 12 minutes, contact back 40 seconds after a new announce, no restart, 4 neighbours, best link ' +
+                'quality 180. "none" = no incident so far. The README explains the other words.')
+            .withCategory('diagnostic'),
+
+        exposes.numeric('incident_count', ea.STATE_GET)
+            .withLabel('Incident count')
+            .withDescription('Number of incidents so far: times without contact with the coordinator, freezes, and restarts ' +
+                'after a crash, a watchdog or low voltage.')
+            .withCategory('diagnostic'),
+
+        exposes.numeric('radio_send_failures', ea.STATE_GET).withLabel('Radio send failures')
+            .withDescription(`Frames that the radio sent to a neighbour and that were not acknowledged. ${COUNTER_NOTE}`).withCategory('diagnostic'),
+        exposes.numeric('message_failures', ea.STATE_GET).withLabel('Message failures')
+            .withDescription(`Messages that did not arrive at their destination. ${COUNTER_NOTE}`).withCategory('diagnostic'),
+        exposes.numeric('route_discoveries', ea.STATE_GET).withLabel('Route discoveries')
+            .withDescription(`How many times the device searched for a route. ${COUNTER_NOTE}`).withCategory('diagnostic'),
+        exposes.numeric('neighbors_lost', ea.STATE_GET).withLabel('Neighbours lost')
+            .withDescription(`Neighbours that the device stopped hearing. ${COUNTER_NOTE}`).withCategory('diagnostic'),
 
         // ---- 3. Setup ----
         exposes.numeric('servo_min_us', ea.ALL)

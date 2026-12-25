@@ -28,6 +28,8 @@ To a Zigbee network the device advertises itself as a blind (a Window Covering).
 - **Optional position feedback (1.3.0)**: with a servo that has a feedback wire, the device knows where the cover really is. It reports the real position, notices a cover moved by hand, stops the motor when the cover is blocked, and tells you when the wire is loose. See [Position feedback](#position-feedback-optional).
 - **Status and heartbeat (1.3.0)**: a `status` value (`ok`, `moving`, `blocked`, …) and a message every 60 seconds, so Zigbee2MQTT can show the device as offline within about two minutes.
 - **USB control page (1.3.0)**: a single HTML file that talks to the board over USB for tests, calibration and diagnostics. See [USB control page](#usb-control-page).
+- **Connection check (1.4.0)**: every 2 minutes the device asks the coordinator for an answer. When the answers stop, it tries to get back by itself, and it keeps a record of what happened. See [Connection check](#connection-check).
+- **Network counters (1.4.0)**: the standard Zigbee Diagnostics cluster, with four of its counters shown in Zigbee2MQTT.
 - **Over-the-air updates** from Zigbee2MQTT, with automatic rollback if a new version fails.
 - **Diagnostics**: reset reason, boot count and chip temperature.
 
@@ -48,7 +50,7 @@ To a Zigbee network the device advertises itself as a blind (a Window Covering).
 
 ### 1. Flash
 
-Prebuilt 1.3.0 binaries are in [`bin/`](bin/). Flash them with [esptool](https://github.com/espressif/esptool) (replace `PORT`, e.g. `COM3` or `/dev/ttyACM0`):
+Prebuilt 1.4.0 binaries are in [`bin/`](bin/). Flash them with [esptool](https://github.com/espressif/esptool) (replace `PORT`, e.g. `COM3` or `/dev/ttyACM0`):
 
 ```bash
 esptool.py --chip esp32c6 -p PORT -b 460800 --before default_reset --after hard_reset write_flash --flash_mode dio --flash_freq 80m --flash_size 2MB 0x0 bin/bootloader.bin 0x8000 bin/partition-table.bin 0xd000 bin/ota_data_initial.bin 0x10000 bin/erkinIO_esp32_servo_blind.bin
@@ -117,6 +119,42 @@ The four `calibration_…` values show what was learned. If they are empty, ther
 
 The `blocked` detection could not be tested fully on the test hardware: the servo was too strong to stop by hand. Treat it as an extra safety net, not as a replacement for safe end points.
 
+## Connection check
+
+A Zigbee device can lose contact with the coordinator while it still has power. Since 1.4.0 the firmware checks for this by itself, tries to get back, and keeps a record of what happened. There is nothing to set up.
+
+**What it does**
+
+- Every 2 minutes the device asks the coordinator for an answer. If none comes, it asks again after 30 seconds.
+- Three missing answers in a row open an **incident**. The device announces itself on the network again, and once more 5 minutes later. If its radio has received nothing at all for 3 minutes, it also puts the radio back into receive mode.
+- If the coordinator still doesn't answer, the device restarts itself: after 1 hour, then 6 hours later, then once a day. If the radio receives nothing, there is an earlier restart after 15 minutes.
+- The first answer from the coordinator ends the incident. The device then sends `last_incident` and `incident_count`.
+
+A device that is not paired is not checked. It searches for a network as before.
+
+**Restarts.** The device restarts itself for a lost connection only while the motor is off, and never during a move, a calibration, a test pulse or an OTA update. A restart doesn't move the servo, and the position and all settings are kept. With `idle_timeout_ms` at 0 the motor stays on after the first move, so these restarts don't happen.
+
+**Frozen firmware.** A separate task watches the Zigbee part of the firmware. If that part stops for 30 seconds, the device switches the motor off and restarts. After three such restarts in a row it waits 6 hours before the next one. A task that hangs for 60 seconds also restarts the device. Each of these is counted as an incident, and so is a restart after a crash or a brownout.
+
+**How to read `last_incident`**
+
+| Text | Meaning |
+|---|---|
+| `none` | No incident so far |
+| `#3 no_route 12m, announce+40s, rst 0, nbr 4 lqi 180` | Incident 3. The coordinator didn't answer for 12 minutes. Contact came back 40 seconds after the device announced itself. It didn't restart. It knew 4 neighbours, the best with a link quality of 180 |
+| `#4 frozen, at 4200a1b2 42013c5e 4200f77a` | Incident 4. The firmware stopped and the device restarted. The numbers are code addresses: they show where it stopped |
+| `#5 reset, reason 9` | Incident 5. The device restarted by itself. The number is the reset reason: 4 = crash, 5 to 7 = watchdog, 9 = low voltage |
+
+The word after the number is the cause:
+
+- `no_route`: the radio still hears the network, but the coordinator doesn't answer.
+- `radio_deaf`: the radio has received nothing for 3 minutes.
+- `not_joined`: the device is off its network.
+
+After the duration comes the last thing the device did, and how long after it the contact came back: `none`, `announce`, `radio_rx` (radio back into receive mode), `restart`, or `power_or_reset` (the incident ended with a power cut or a reset). `rst` is the number of restarts during the incident. The neighbours and the link quality are from the moment the incident began.
+
+**The record.** The last 8 incidents are saved in flash, with at most 24 writes a day. The last 64 events (joins, missing answers, announces, restarts, …) are kept in a memory that survives a restart but not a power cut. **Save event log** on the [USB control page](#usb-control-page) saves both as a text file.
+
 ## What Zigbee2MQTT shows
 
 | Value | Meaning |
@@ -128,11 +166,19 @@ The `blocked` detection could not be tested fully on the test hardware: the serv
 | `device_temperature` | Chip temperature, every 5 minutes |
 | `last_reset_reason` | Why it last started: `power_on`, `software`, `brownout`, `crash`, `watchdog`, … `storage_erased` means the saved settings were damaged and are back to defaults |
 | `boot_count` | Number of starts since it was flashed |
+| `last_incident` | The last incident and how the device got back, see [Connection check](#connection-check) |
+| `incident_count` | Number of incidents so far |
+| `radio_send_failures` | Frames that the radio sent to a neighbour and that were not acknowledged |
+| `message_failures` | Messages that did not arrive at their destination |
+| `route_discoveries` | How many times the device searched for a route |
+| `neighbors_lost` | Neighbours that the device stopped hearing |
 | `servo_min_us`, `servo_max_us`, `move_speed_ms`, `idle_timeout_ms` | Calibration, see above |
 | `feedback`, `calibrate`, `set_open_position`, `set_closed_position` | Position feedback, see above |
 | `test_pulse_us` | Test pulse, see above |
 | `calibration_low_us`, `calibration_low_mv`, `calibration_high_us`, `calibration_high_mv` | Result of **Calibrate** |
 | `identify_action` | Blinks the LED so you can find the device |
+
+The last four are counters from the Zigbee stack (Diagnostics cluster). The device doesn't send them by itself: press the refresh button next to a value to read it. They can drop back towards 0 without a restart.
 
 **Online / offline.** The device sends its status and position every 60 seconds. To see it go offline quickly, give it a short availability timeout in Zigbee2MQTT's `configuration.yaml` (the value is in minutes):
 
@@ -163,6 +209,7 @@ It needs no installation and no special firmware: it talks to the normal firmwar
 - **Auto calibrate**: the same as **Calibrate** in Zigbee2MQTT. The result is saved in the device.
 - **Chart** of the last 20 seconds, and **Save CSV** for everything since you connected.
 - **Device**: everything the device has saved or measured, with a short explanation for each value. It refreshes every 2 seconds; a checkbox switches that off. Buttons switch the feedback on and off, set the open or closed position, and move the cover to a position in %.
+- **Save event log**: saves the last incidents and events of the [Connection check](#connection-check) as a text file. Needs firmware 1.4.0 or later.
 - **Settings**: the open and closed pulse, the speed and the motor-off delay, the same four settings as in Zigbee2MQTT. They are saved in the device. **Copy value from slider** puts the pulse of the slider into the box, so you can find a position with Motor ON and then save it. This also works for a servo without feedback, and without Zigbee2MQTT.
 - **Backup**: export the settings, feedback on or off, and the calibration to a small JSON file, and import them again later. The file holds nothing about the Zigbee network. The import shows the values and asks before it writes them, and it does not move the servo. A calibration is correct only for the servo it was made with.
 - **History**: every change of a value in the Device table, with the time.
@@ -200,15 +247,15 @@ The button never moves the servo.
 
 Version 1.1.0 and later can be updated over the air. A device on 1.0.0 needs one USB flash first, which also installs the rollback-capable bootloader (the bootloader itself can't be updated over the air).
 
-The update file for this release is [`bin/espServoBlind-1.3.0.ota`](bin/espServoBlind-1.3.0.ota), with its index file next to it.
+The update file for this release is [`bin/espServoBlind-1.4.0.ota`](bin/espServoBlind-1.4.0.ota), with its index file next to it.
 
 **Install it from Zigbee2MQTT**
 
-1. Copy `espServoBlind-1.3.0.ota` and `espServoBlind-1.3.0.index.json` into Zigbee2MQTT's data folder.
+1. Copy `espServoBlind-1.4.0.ota` and `espServoBlind-1.4.0.index.json` into Zigbee2MQTT's data folder.
 2. Point Zigbee2MQTT at the index file in its `configuration.yaml`, and restart it:
    ```yaml
    ota:
-     zigbee_ota_override_index_location: espServoBlind-1.3.0.index.json
+     zigbee_ota_override_index_location: espServoBlind-1.4.0.index.json
    ```
 3. On the device's **OTA** tab, click **Check for update**, then **Update**.
 
@@ -218,7 +265,7 @@ Alternatively, publish the file itself to `zigbee2mqtt/bridge/request/device/ota
 {"id": "<device name or IEEE>", "hex": {"data": "<the .ota file as hex>", "file_name": "espServoBlind-<version>.ota"}}
 ```
 
-Update the converter in Zigbee2MQTT as well (see [Quick start](#2-add-the-converter-to-zigbee2mqtt)), or the new values won't show.
+Update the converter in Zigbee2MQTT as well (see [Quick start](#2-add-the-converter-to-zigbee2mqtt)), and click **Interview** on the device once after the update. Without these two steps the new values don't work.
 
 **What to expect**
 - The download takes **about an hour** at Zigbee2MQTT's default settings. The cover keeps working meanwhile.
@@ -250,9 +297,10 @@ idf.py build flash monitor
 
 ## Upgrading from older versions
 
-- **From 1.1.0:** update over the air, or flash the four files over USB as in [Quick start](#1-flash). Nothing is erased and nothing has to be set again: all settings are kept, and feedback stays off until you switch it on. Replace `espServoBlind.js` in Zigbee2MQTT with `espServoBlind.mjs`.
+- **From 1.3.0:** update over the air, or flash over USB as in [Quick start](#1-flash). Only the app changed: the bootloader and the partition table are the same files as in 1.3.0. Settings, calibration and the Zigbee network are kept. Then install the new `espServoBlind.mjs` and click **Interview** on the device once in Zigbee2MQTT. The new values need both.
+- **From 1.1.0:** the same as from 1.3.0. Nothing is erased and nothing has to be set again: all settings are kept, and feedback stays off until you switch it on. Replace `espServoBlind.js` in Zigbee2MQTT with `espServoBlind.mjs`.
 - **From 1.0.0:** 1.1.0 changed the Zigbee role from end device to router. Flash all four files over USB without erasing (calibration and position stay); this also installs the rollback bootloader, so every later update can go over the air. On first start the firmware clears only its old network data. Turn on Permit join; it rejoins within 5 minutes, or at once if you press the button. Don't remove the device in Zigbee2MQTT first, so names and Home Assistant entities stay. Afterwards click **Interview** and **Reconfigure** on the device.
-- **Any version:** update the converter in Zigbee2MQTT as well. The 1.3.0 converter also works with older firmware; the new values then stay empty.
+- **Any version:** update the converter in Zigbee2MQTT as well. The 1.4.0 converter also works with older firmware; the new values then stay empty.
 
 ## Repository layout
 
@@ -262,10 +310,20 @@ idf.py build flash monitor
 | [`espServoBlind.mjs`](espServoBlind.mjs) | Zigbee2MQTT external converter |
 | [`tools/servo_live.html`](tools/servo_live.html) | USB control page |
 | [`tools/make_ota.py`](tools/make_ota.py) | Wraps a build into a Zigbee OTA file (no dependencies) |
-| [`bin/`](bin/) | Prebuilt 1.3.0 binaries and the OTA update file |
+| [`bin/`](bin/) | Prebuilt 1.4.0 binaries and the OTA update file |
 | [`partitions.csv`](partitions.csv) | Two app slots for OTA, plus Zigbee storage |
 
 ## Changelog
+
+**1.4.0**
+- Connection check: every 2 minutes the device asks the coordinator for an answer. When the answers stop, it announces itself again, puts a silent radio back into receive mode and, as the last step, restarts itself, with longer and longer waits.
+- It restarts for a lost connection only while the motor is off, and never during a move, a calibration, a test pulse or an OTA update.
+- If the Zigbee part of the firmware stops for 30 seconds, the device restarts. A task that hangs for 60 seconds now restarts it too.
+- New `last_incident` and `incident_count`: what happened, and how the device got back. The last 8 incidents are saved in flash.
+- Standard Zigbee Diagnostics cluster, with four counters in Zigbee2MQTT: `radio_send_failures`, `message_failures`, `route_discoveries` and `neighbors_lost`.
+- USB: new `log` command, and **Save event log** on the control page. `info` also shows the last incident.
+- Only the app changed: the bootloader and the partition table are the same files as in 1.3.0. No setting is lost and nothing has to be set again.
+- After the update, install the new converter and interview the device once in Zigbee2MQTT.
 
 **1.3.0**
 - Optional position feedback for servos with a feedback wire (GPIO 4): real position, `moved_by_hand`, `blocked` and `no_feedback` detection, automatic calibration, and "set open / closed position here".

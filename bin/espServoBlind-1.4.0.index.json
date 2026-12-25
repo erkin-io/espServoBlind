@@ -1,0 +1,13 @@
+[
+  {
+    "fileName": "espServoBlind-1.4.0.ota",
+    "fileVersion": 17039360,
+    "fileSize": 666030,
+    "url": "espServoBlind-1.4.0.ota",
+    "imageType": 21314,
+    "manufacturerCode": 4891,
+    "sha512": "bfc34753eabbfcd723b47ec7871ac9ede412869f0d86b91074a808b0f88c8c674808907ead30e63ab88f1145e8b84faa81d7f1ebf101208cc26fce2afa2de18e",
+    "otaHeaderString": "espServoBlind 1.4.0",
+    "modelId": "espServoBlind"
+  }
+]

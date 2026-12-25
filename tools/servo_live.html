@@ -84,6 +84,7 @@ h2{font-size:16px;margin:0 0 10px}
     <h2>Device</h2>
     <div class="row">
       <button id="info" class="dev" disabled>Refresh</button>
+      <button id="log" class="dev" disabled>Save event log</button>
       <button id="fbon" class="dev" disabled>Feedback on</button>
       <button id="fboff" class="dev" disabled>Feedback off</button>
       <button id="seto" class="dev" disabled>Set open position here</button>
@@ -144,6 +145,7 @@ let port, writer, reader, connected = false, motorOn = false, dragging = false, 
 let lo = 400, hi = 2600;
 const data = [];      // {t, cmd, mv} for the chart
 const record = [];    // everything since connect, for the CSV
+let eventLog = [];    // answer to "log", collected until "L end", then saved as a text file
 let info = [];        // answer to "info", collected until "I end"
 let calibrated = false;
 
@@ -174,6 +176,8 @@ const FIELDS = [
   ['zigbee_channel', 'Radio channel of the Zigbee network.'],
   ['zigbee_pan_id', 'Identifier of the Zigbee network.'],
   ['zigbee_address', 'Short address of this board on the network.'],
+  ['incident_count', 'Number of incidents so far: times without contact with the coordinator, freezes, and restarts after a crash or low voltage. Firmware 1.4.0 or later.'],
+  ['last_incident', 'The last incident and how the board got back: cause, duration, last action, restarts (rst), neighbours (nbr). "Save event log" has the details. Firmware 1.4.0 or later.'],
 ];
 const QUIET = ['feedback_mv', 'chip_temperature', 'uptime_s'];   // not written to the history
 const SETTINGS = { servo_min_us: 'min', servo_max_us: 'max', move_speed_ms: 'spd', idle_timeout_ms: 'idle' };   // key -> USB command
@@ -272,6 +276,16 @@ function onLine(line) {
     } else if (p.length >= 3) {
       info.push([p[1], p.slice(2).join(' ')]);
     }
+  } else if (p[0] === 'L') {
+    if (p[1] === 'end') {
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob([eventLog.join('\n') + '\n'], { type: 'text/plain' }));
+      a.download = 'servo_event_record.txt';
+      a.click();
+      eventLog = [];
+    } else {
+      eventLog.push(p.slice(1).join(' '));
+    }
   } else if (p[0] === 'C' && p.length >= 5) {
     calibrating = false;
     enable();
@@ -328,6 +342,7 @@ $('disconnect').onclick = async () => {
 
 const later = () => setTimeout(() => send('info'), 600);
 $('info').onclick = () => send('info');
+$('log').onclick = () => { eventLog = []; send('log'); };
 $('fbon').onclick = () => { send('fb 1'); later(); };
 $('fboff').onclick = () => { send('fb 0'); later(); };
 $('seto').onclick = () => { send('seto'); later(); };
