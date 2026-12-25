@@ -41,3 +41,10 @@ CONFIG_ZB_RADIO_NATIVE=y
 # otherwise the bootloader returns to the previous one. Needs the bootloader flashed once over USB.
 #
 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+
+#
+# Task watchdog: a task that hangs for 60 seconds restarts the device, instead of only a
+# warning on the console. The last resort behind the supervisor in main/health.c.
+#
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=60

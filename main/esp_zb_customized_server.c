@@ -22,13 +22,14 @@
 #include "esp_rom_sys.h"
 #include "esp_zigbee_core.h"
 #include "ha/esp_zigbee_ha_standard.h"
+#include "health.h"
 
 #define TAG "ESP_SERVO_BLIND"
 
-#define FW_VERSION_STR "\x05""1.3.0"
-#define FW_APP_VERSION 3
+#define FW_VERSION_STR "\x05""1.4.0"
+#define FW_APP_VERSION 4
 // OTA file version, one byte each: major.minor.patch.build. Must grow with every release.
-#define FW_FILE_VERSION 0x01030001
+#define FW_FILE_VERSION 0x01040000
 
 // -- OTA --
 #define OTA_IMAGE_TYPE          0x5342   // "SB": espServoBlind
@@ -157,6 +158,9 @@
 #define ATTR_CAL_LO_MV_ID        0x0017   // u16, ...and feedback voltage there
 #define ATTR_CAL_HI_US_ID        0x0018   // u16, high end, pulse
 #define ATTR_CAL_HI_MV_ID        0x0019   // u16, high end, voltage
+// Added in 1.4.0 (connection check, see health.c)
+#define ATTR_LAST_INCIDENT_ID    0x0020   // text, always HEALTH_TEXT_MAX long, filled up with spaces
+#define ATTR_INCIDENT_COUNT_ID   0x0021   // u16, incidents so far
 
 // Reported as "last reset reason" when the settings storage had to be erased at boot
 #define RESET_REASON_STORAGE_ERASED 0x80
@@ -674,6 +678,26 @@ static void report_diagnostics(void) {
     send_report_to_coordinator(CUSTOM_CLUSTER_ID, ATTR_RESET_REASON_ID);
     send_report_to_coordinator(CUSTOM_CLUSTER_ID, ATTR_BOOT_COUNT_ID);
     send_report_to_coordinator(CUSTOM_CLUSTER_ID, ATTR_CHIP_TEMP_ID);
+}
+
+// -- INCIDENTS (connection check, health.c) --
+// The last incident as a ZCL string: one length byte, then the text. The length is always the
+// same and the rest is spaces; the converter removes them.
+static void incident_text(uint8_t out[HEALTH_TEXT_MAX + 1]) {
+    char text[HEALTH_TEXT_MAX + 1];
+    health_last_incident(text);
+    out[0] = HEALTH_TEXT_MAX;
+    memset(&out[1], ' ', HEALTH_TEXT_MAX);
+    memcpy(&out[1], text, strnlen(text, HEALTH_TEXT_MAX));
+}
+
+// Called by health.c in the Zigbee task when the count or the text has changed
+static void report_incident(void) {
+    uint8_t text[HEALTH_TEXT_MAX + 1];
+    uint16_t count = health_incident_count();
+    incident_text(text);
+    set_custom_attr_locked(ATTR_LAST_INCIDENT_ID, text, true);
+    set_custom_attr_locked(ATTR_INCIDENT_COUNT_ID, &count, true);
 }
 
 // -- CHIP TEMPERATURE --
@@ -1202,15 +1226,17 @@ static void move_task(void *pvParameters) {
 
         uint8_t cur = current_position();
         s_status = STATUS_OK;
-        esp_zb_lock_acquire(portMAX_DELAY);
-        report_status_locked();
-        report_position_locked(cur, true);
-        esp_zb_lock_release();
+        // Saved before the report: the report waits for the Zigbee lock, and if the Zigbee task
+        // is stuck, the restart that follows must find the position in flash
         if (!fb && (nvs_dirty || cur != saved_pos)) {
             save_motion_state_to_nvs(false, cur);
             saved_pos = cur;
             nvs_dirty = false;
         }
+        esp_zb_lock_acquire(portMAX_DELAY);
+        report_status_locked();
+        report_position_locked(cur, true);
+        esp_zb_lock_release();
         ESP_LOGI(TAG, "At %d%%", cur);
     }
 }
@@ -1559,7 +1585,10 @@ static void ota_start_join_watchdog(void) {
 static void ota_confirm_cb(uint8_t param);
 
 static void ota_contact_rsp_cb(esp_zb_zdp_status_t zdo_status, esp_zb_zdo_ieee_addr_rsp_t *resp, void *user_ctx) {
-    if (zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS) s_coordinator_seen = true;
+    if (zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS) {
+        s_coordinator_seen = true;
+        health_contact();
+    }
     if (!ota_running_image_pending()) return;
     if (!s_coordinator_seen) {
         ESP_LOGW(TAG, "OTA: no answer from the coordinator yet, asking again");
@@ -1723,8 +1752,14 @@ static void boot_report_cb(uint8_t step) {
     esp_zb_scheduler_alarm(boot_report_cb, step + 1, BOOT_REPORT_STEP_MS);
 }
 
+// Every change goes into the event record of health.c
+static void set_joined(bool joined) {
+    if (s_network_joined != joined) health_joined_changed(joined);
+    s_network_joined = joined;
+}
+
 static void on_network_up(void) {
-    s_network_joined = true;
+    set_joined(true);
     s_retry_delay_ms = RETRY_MIN_MS;
     // Not confirmed here: if a report below crashed a freshly confirmed image, it would restart
     // forever with no way back. Confirm only after it has stayed up for a while.
@@ -1794,6 +1829,7 @@ static void probe_rsp_cb(esp_zb_zdp_status_t zdo_status, esp_zb_zdo_ieee_addr_rs
     esp_zb_scheduler_alarm_cancel(probe_timeout_cb, 0);
     if (zdo_status == ESP_ZB_ZDP_STATUS_SUCCESS) {
         s_coordinator_seen = true;
+        health_contact();
         ESP_LOGI(TAG, "Coordinator answered");
         connect_done(LED_SIGNAL_OK);
     } else {
@@ -1834,6 +1870,16 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
     esp_err_t err_status = signal_struct->esp_err_status;
     esp_zb_app_signal_type_t sig_type = *p_sg_p;
 
+    // Every signal goes to health.c first, with the network status if it has one. It keeps the
+    // ones worth a line in the event record.
+    if (sig_type == ESP_ZB_NLME_STATUS_INDICATION) {
+        const esp_zb_zdo_signal_nwk_status_indication_params_t *nwk =
+            (const esp_zb_zdo_signal_nwk_status_indication_params_t *)esp_zb_app_signal_get_params(p_sg_p);
+        if (nwk) health_signal(sig_type, err_status, nwk->status, nwk->network_addr);
+    } else {
+        health_signal(sig_type, err_status, 0xFF, 0);
+    }
+
     switch (sig_type) {
         case ESP_ZB_ZDO_SIGNAL_SKIP_STARTUP:
             bdb_start_top_level_commissioning_cb(ESP_ZB_BDB_MODE_INITIALIZATION);
@@ -1849,7 +1895,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
                     on_network_up();
                 }
             } else {
-                s_network_joined = false;
+                set_joined(false);
                 schedule_commissioning_retry(ESP_ZB_BDB_MODE_INITIALIZATION);
             }
             break;
@@ -1858,7 +1904,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
                 ESP_LOGI(TAG, "Joined network (PAN 0x%04hx, channel %d)", esp_zb_get_pan_id(), esp_zb_get_current_channel());
                 on_network_up();
             } else if (!esp_zb_bdb_dev_joined()) {
-                s_network_joined = false;
+                set_joined(false);
                 schedule_commissioning_retry(ESP_ZB_BDB_MODE_NETWORK_STEERING);
             }
             break;
@@ -1866,7 +1912,7 @@ void esp_zb_app_signal_handler(esp_zb_app_signal_t *signal_struct) {
             esp_zb_zdo_signal_leave_params_t *leave = (esp_zb_zdo_signal_leave_params_t *)esp_zb_app_signal_get_params(p_sg_p);
             if (leave && leave->leave_type == ESP_ZB_NWK_LEAVE_TYPE_RESET) {
                 ESP_LOGW(TAG, "Removed from the network, searching for one");
-                s_network_joined = false;
+                set_joined(false);
                 s_retry_delay_ms = RETRY_MIN_MS;
                 schedule_commissioning_retry(ESP_ZB_BDB_MODE_NETWORK_STEERING);
             }
@@ -1929,6 +1975,7 @@ static void button_task(void *pvParameters) {
 // and on events:
 //   C <lo_us> <lo_mv> <hi_us> <hi_mv>     a calibration has finished
 //   I <key> <value>                       answer to "info", ended by "I end"
+//   L <text>                              answer to "log", ended by "L end"
 // Commands, one per line:
 //   on            test pulse at the present position      t <us>     test pulse target
 //   off           motor off                               v <us/s>   test pulse speed
@@ -1937,6 +1984,7 @@ static void button_task(void *pvParameters) {
 //   min/max <us>  open/closed pulse (saved)               spd/idle <ms>  speed, motor-off delay (saved)
 //   calset <lo_us> <lo_mv> <hi_us> <hi_mv>   restore an exported calibration (saved)
 //   info          print settings and state
+//   log           print the saved incidents and the event record (health.c)
 static bool s_usb_stream = false;
 
 static void usb_send(const char *text) {
@@ -1990,7 +2038,20 @@ static void usb_info(void) {
         snprintf(line, sizeof(line), "I zigbee_channel %u\nI zigbee_pan_id 0x%04x\nI zigbee_address 0x%04x\n", channel, pan, addr);
         usb_send(line);
     }
+    char text[HEALTH_TEXT_MAX + 1];
+    health_last_incident(text);
+    snprintf(line, sizeof(line), "I incident_count %u\n", health_incident_count());
+    usb_send(line);
+    snprintf(line, sizeof(line), "I last_incident %s\n", text);
+    usb_send(line);
     usb_send("I end\n");
+}
+
+// For the long answer to "log": a short wait after each line, so the USB buffer, which never
+// waits, does not drop lines
+static void usb_print_paced(const char *line) {
+    usb_send(line);
+    vTaskDelay(pdMS_TO_TICKS(20));
 }
 
 static void usb_set_feedback(bool on) {
@@ -2095,6 +2156,12 @@ static void usb_command(char *line) {
         usb_teach(true);
     } else if (strcmp(line, "info") == 0) {
         usb_info();
+    } else if (strcmp(line, "log") == 0) {
+        health_print(usb_print_paced);
+#ifdef SERVO_TEST_HOOKS
+    } else if (strncmp(line, "test ", 5) == 0) {
+        health_test(line + 5);
+#endif
     }
 }
 
@@ -2145,6 +2212,63 @@ static void usb_task(void *pvParameters) {
         snprintf(out, sizeof(out), "T %d %d %d %d %d\n", s_pulse_us, s_pulse_target_us, s_fb_mv, lo, hi);
         usb_send(out);
     }
+}
+
+// -- DIAGNOSTICS CLUSTER (standard, 0x0B05) --
+// The counters of the Zigbee stack. They all start at 0; the device does not report them, a hub
+// reads them when it wants. An attribute the stack does not accept is left out with a warning.
+static void add_diagnostics_cluster(esp_zb_cluster_list_t *cluster_list) {
+    static const uint16_t attrs[] = {
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_NUMBER_OF_RESETS_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_MAC_TX_UCAST_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_MAC_TX_UCAST_RETRY_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_MAC_TX_UCAST_FAIL_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_APS_TX_UCAST_SUCCESS_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_APS_TX_UCAST_RETRY_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_APS_TX_UCAST_FAIL_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_ROUTE_DISC_INITIATED_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_NEIGHBOR_ADDED_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_NEIGHBOR_REMOVED_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_NEIGHBOR_STALE_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_NWK_DECRYPT_FAILURES_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_PACKET_BUFFER_ALLOCATE_FAILURES_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_LAST_LQI_ID,
+        ESP_ZB_ZCL_ATTR_DIAGNOSTICS_LAST_RSSI_ID,
+    };
+    esp_zb_attribute_list_t *cluster = esp_zb_diagnostics_cluster_create(NULL);
+    if (!cluster) return;
+    uint32_t zero = 0;
+    for (size_t i = 0; i < sizeof(attrs) / sizeof(attrs[0]); i++) {
+        esp_err_t err = esp_zb_diagnostics_cluster_add_attr(cluster, attrs[i], &zero);
+        if (err != ESP_OK) ESP_LOGW(TAG, "Diagnostics attribute 0x%04x not added: %s", attrs[i], esp_err_to_name(err));
+    }
+    esp_err_t err = esp_zb_cluster_list_add_diagnostics_cluster(cluster_list, cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    if (err != ESP_OK) ESP_LOGW(TAG, "Diagnostics cluster not added: %s", esp_err_to_name(err));
+}
+
+// -- HOOKS FOR health.c --
+static bool health_servo_idle(void) {
+    return s_pulse_us == 0 && !s_move_busy;
+}
+
+// A restart to get the connection back must not interrupt anything: no move, test pulse or
+// calibration, running or waiting, no OTA download, and no new image that is still on trial
+static bool health_can_restart(void) {
+    return health_servo_idle() && !s_move_request && !s_raw_active && !s_cal_request &&
+           s_status != STATUS_CALIBRATING && !s_ota_active && !ota_running_image_pending();
+}
+
+// Right before a restart: the move task is stopped where it is and the PWM is switched off,
+// with time for the last pulse to end, so the servo is not left driven
+static void health_servo_stop(void) {
+    if (s_move_task) vTaskSuspend(s_move_task);
+    if (s_pulse_us == 0) return;
+    servo_off();
+    vTaskDelay(pdMS_TO_TICKS(2 * MOVE_FRAME_MS + 10));
+}
+
+static bool health_network_joined(void) {
+    return s_network_joined;
 }
 
 // -- ZIGBEE INITIALIZATION TASK --
@@ -2250,7 +2374,13 @@ static void esp_zb_task(void *pvParameters) {
     esp_zb_custom_cluster_add_custom_attr(custom_cluster, ATTR_CAL_LO_MV_ID, ESP_ZB_ZCL_ATTR_TYPE_U16, ro_access, &cal_lo_mv);
     esp_zb_custom_cluster_add_custom_attr(custom_cluster, ATTR_CAL_HI_US_ID, ESP_ZB_ZCL_ATTR_TYPE_U16, ro_access, &cal_hi_us);
     esp_zb_custom_cluster_add_custom_attr(custom_cluster, ATTR_CAL_HI_MV_ID, ESP_ZB_ZCL_ATTR_TYPE_U16, ro_access, &cal_hi_mv);
+    uint8_t incident[HEALTH_TEXT_MAX + 1];
+    uint16_t incident_count = health_incident_count();
+    incident_text(incident);
+    esp_zb_custom_cluster_add_custom_attr(custom_cluster, ATTR_LAST_INCIDENT_ID, ESP_ZB_ZCL_ATTR_TYPE_CHAR_STRING, ro_access, incident);
+    esp_zb_custom_cluster_add_custom_attr(custom_cluster, ATTR_INCIDENT_COUNT_ID, ESP_ZB_ZCL_ATTR_TYPE_U16, ro_access, &incident_count);
     esp_zb_cluster_list_add_custom_cluster(esp_zb_cluster_list, custom_cluster, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE);
+    add_diagnostics_cluster(esp_zb_cluster_list);
 
     esp_zb_endpoint_config_t endpoint_config = {
         .endpoint = ENDPOINT,
@@ -2269,6 +2399,7 @@ static void esp_zb_task(void *pvParameters) {
     ESP_ERROR_CHECK(esp_zb_start(false));
     if (migrate || s_storage_erased) save_role();
     s_zb_started = true;
+    health_zigbee_started();
     esp_zb_stack_main_loop();
 }
 
@@ -2296,6 +2427,14 @@ void app_main(void) {
     s_cfg_mutex = xSemaphoreCreateMutex();
     load_config_from_nvs();
     update_boot_diagnostics();
+    const health_hooks_t hooks = {
+        .can_restart = health_can_restart,
+        .servo_idle = health_servo_idle,
+        .servo_safe_stop = health_servo_stop,
+        .network_joined = health_network_joined,
+        .incident_changed = report_incident,
+    };
+    health_init(&hooks, s_reset_reason, s_boot_count);
     ota_start_join_watchdog();
 
     ledc_timer_config_t ledc_timer = {
